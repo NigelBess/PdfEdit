@@ -79,7 +79,9 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method, parts, query):
         if method == "GET" and not parts:
             with open(_UI, "rb") as f:
-                return self._send(200, f.read(), "text/html; charset=utf-8")
+                # the same page is also published as a static site; tell it to use this server
+                page = f.read().replace(b'PDFEDIT_MODE = "web"', b'PDFEDIT_MODE = "local"')
+                return self._send(200, page, "text/html; charset=utf-8")
 
         if parts[:1] != ["api"]:
             return self._error(404, "not found")

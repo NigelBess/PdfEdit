@@ -2,11 +2,16 @@
 
 Change the text of ordinary ("flat", printable) PDFs while everything else on the page stays as it
 was. Click a piece of text, type the new text, press Enter. The replacement is drawn on the same
-baseline in the same font, size and colour. Runs entirely on your own computer.
+baseline in the same font, size and colour.
 
-## Use it
+It comes in two forms that share one engine and one interface:
 
-Double-click `run.bat` (or run `python -m pdfedit`). Your browser opens the editor.
+- **A website with nothing to install.** The PDF engine runs inside your browser tab. Your
+  documents are never uploaded; the site is only static files.
+- **A desktop tool** (`python -m pdfedit`) that also has a command line for changing many files
+  at once.
+
+## Using it
 
 1. Drop one or more PDFs onto the page, or use **Open PDFs…**
 2. Click any text, edit it, press **Enter** (Esc cancels, Ctrl+Z undoes).
@@ -20,29 +25,28 @@ When text gets longer or shorter, the little bar under the edit box chooses whic
 *Keep left* (default; text that follows on the same line slides along), *Centre* or *Keep right*
 (useful for right-aligned numbers).
 
-### Many files at once
-
-```
-python -m pdfedit replace "Acme Corporation" "Initech LLC" invoices\*.pdf
-python -m pdfedit replace -i "draft" "FINAL" *.pdf --out-dir done
-```
-
-Writes `name-edited.pdf` next to each original (or into `--out-dir`; `--in-place` overwrites).
-
 ## How the font is kept
 
-A PDF usually embeds only the characters it actually uses from each font. So for each edit the
-tool picks, in this order:
+A PDF usually embeds only the characters it actually uses from each font. Characters you do not
+change are redrawn with their original glyphs at their original positions, so kerning,
+justification, letter-spacing and ligatures survive. For characters you type, the tool picks, in
+this order:
 
-1. **The font embedded in the PDF** — used whenever it contains every character you typed.
-2. **The same font installed on this computer** (matched by name) — used when you type a
-   character the PDF's copy lacks. Same typeface, so the look is the same.
-3. **A look-alike** (sans / serif / mono, bold / italic) — only if the font is neither complete
-   in the PDF nor installed. The editor warns you when this happens; Undo if it looks off, or
-   install the font and retry.
+1. **The font embedded in the PDF**, whenever it contains every character you typed.
+2. **Your own copy of the same font**, matched by name.
+   - Desktop tool: fonts installed on the computer.
+   - Website: fonts installed on your computer, after you click **Use my installed fonts** and
+     allow it (Chrome and Edge on desktop), or a font file you add by hand (any browser).
+3. **The same font from the site's open font library** (website only): openly licensed
+   families such as Roboto, Open Sans and Lato.
+4. **A free stand-in with identical letter widths** (website only), for common commercial fonts:
+   Carlito for Calibri, Arimo for Arial, Liberation Serif for Times New Roman, Cousine for Courier New,
+   Caladea for Cambria, Gelasio for Georgia. Spacing is unchanged; letter shapes differ slightly.
+   The editor tells you when this happens.
+5. **A look-alike** (sans / serif / mono, bold / italic), with a warning. Undo if it looks off.
 
-Characters you did not change are redrawn with their original glyphs at their original
-positions, so kerning, justification, letter-spacing and ligatures survive.
+Commercial fonts are never hosted or distributed by the website; they only ever come from the
+user's own computer.
 
 ## What it does not do
 
@@ -57,13 +61,69 @@ positions, so kerning, justification, letter-spacing and ligatures survive.
 - Tagged-PDF accessibility structure and digital signatures are not updated (any edit
   invalidates a signature).
 
-## Layout of this folder
+## Desktop tool
+
+Requires Python 3.9+ and [PyMuPDF](https://pymupdf.readthedocs.io).
+
+```
+pip install -r requirements.txt
+python -m pdfedit                 # opens the editor in your browser (Windows: run.bat)
+```
+
+Many files at once:
+
+```
+python -m pdfedit replace "Acme Corporation" "Initech LLC" invoices/*.pdf
+python -m pdfedit replace -i "draft" "FINAL" *.pdf --out-dir done
+```
+
+This writes `name-edited.pdf` next to each original (or into `--out-dir`; `--in-place` overwrites).
+
+## Website
+
+The site is a folder of static files; there is no server-side code.
+
+```
+pip install fonttools
+python tools/build_fonts.py                                   # once: downloads the open font library into web/fonts
+python tools/build_site.py --source-url https://github.com/YOU/REPO   # writes dist/
+python -m http.server 8000 --directory dist                   # try it at http://localhost:8000
+```
+
+How it works: `index.html` starts `worker.js`, which loads [Pyodide](https://pyodide.org)
+(Python compiled to WebAssembly, fetched from the jsDelivr CDN together with PyMuPDF) and then
+the same `engine.py` and `fonts.py` the desktop tool uses. The first visit downloads about
+30 MB from the CDN; after that the browser has it cached.
+
+To publish, upload `dist/` to any static host that serves HTTPS. HTTPS matters: browsers only
+allow reading installed fonts on secure pages. On AWS that means an S3 bucket behind
+CloudFront, for example:
+
+```
+aws s3 sync dist s3://YOUR-BUCKET --delete --exclude "fonts/*" --cache-control "no-cache"
+aws s3 sync dist/fonts s3://YOUR-BUCKET/fonts --delete --cache-control "public, max-age=31536000"
+aws cloudfront create-invalidation --distribution-id YOUR-ID --paths "/index.html" "/worker.js" "/py/*"
+```
+
+(`build_fonts.py --families a,b,c` builds a different set of families; names are the folder
+names in the [Google Fonts repository](https://github.com/google/fonts).)
+
+## Layout of this repository
 
 - `pdfedit/engine.py` – finding text on a page, erasing it, drawing the replacement
-- `pdfedit/fonts.py` – choosing the font (embedded / installed / look-alike)
-- `pdfedit/server.py`, `pdfedit/ui.html` – the local web interface (bound to 127.0.0.1 only)
+- `pdfedit/fonts.py` – choosing the font (embedded / own copy / library / stand-in / look-alike)
+- `pdfedit/ui.html` – the interface, used by both forms
+- `pdfedit/server.py`, `pdfedit/__main__.py` – desktop tool: local server (127.0.0.1 only) and CLI
+- `pdfedit/webapi.py`, `web/worker.js` – website: the engine's entry point in the browser
+- `tools/build_fonts.py`, `tools/build_site.py` – build the font library and the site
 - `tests/test_engine.py` – regression tests: `python tests/test_engine.py`
 - `tests/roundtrip.py` – try the engine on your own files: `python tests/roundtrip.py some.pdf`
 
-Requires Python 3.9+ and [PyMuPDF](https://pymupdf.readthedocs.io) (`pip install -r requirements.txt`).
-PyMuPDF is AGPL-licensed, which matters if you ever distribute this tool outside your organisation.
+## Licence
+
+GNU Affero General Public License v3.0 (see `LICENSE`), because the engine is built on PyMuPDF,
+which is AGPL-licensed. If you run a modified version of the website for others, the AGPL
+requires you to offer them your source; `build_site.py --source-url` puts that link on the page.
+
+The fonts in the open font library are not part of this project. Each family keeps its own
+licence (SIL Open Font License or Apache License 2.0), included next to its files.

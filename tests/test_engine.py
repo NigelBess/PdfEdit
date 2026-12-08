@@ -105,10 +105,37 @@ def test_replace_all_and_save():
     assert all("Regular Helvetica line" in p.get_text() for p in saved)
 
     d = load("edge.pdf")
-    original = len(d.save_bytes())
     s = span(d, 0, "Invoice")
     d.edit(0, s.id, "Invoice #99871-ZQ")                    # needs glyphs the subset lacks
-    assert len(d.save_bytes()) < original + 60_000          # added font is subsetted on save
+    saved = fitz.open(stream=d.save_bytes(), filetype="pdf")
+    # the font added for the edit is kept whole, so the saved file can be edited again
+    whole = [f for f in saved[0].get_fonts() if f[4].startswith("PE")]
+    assert whole and all(fitz.Font(fontbuffer=saved.extract_font(f[0])[3]).has_glyph(ord("w"))
+                         for f in whole)
+
+
+def test_editing_a_file_this_tool_saved_before():
+    # Files saved by older versions carry cut-down fonts, and other tools cut fonts down
+    # too. New letters must never be drawn with glyphs a font no longer has.
+    d = load("edge.pdf")
+    d.edit(0, span(d, 0, "Invoice").id, "Invoice #99871-ZQ")
+    again = Document(d.save_bytes(), "again.pdf")
+    text = "Wavy Kumquat 4455 Mixed"
+    again.edit(0, span(again, 0, "Invoice").id, text)
+    final = fitz.open(stream=again.save_bytes(), filetype="pdf")
+    page = final[0]
+    assert text in page.get_text().replace(chr(160), " ")
+    for block in page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", []):
+            for sp in line["spans"]:
+                if "".join(c["c"] for c in sp["chars"]).replace(chr(160), " ") != text:
+                    continue
+                for c in sp["chars"]:
+                    if c["c"].strip():
+                        pix = page.get_pixmap(dpi=150, clip=fitz.Rect(c["bbox"]), colorspace=fitz.csGRAY)
+                        assert min(pix.samples) < 128, "blank glyph for %r" % c["c"]
+                return
+    raise AssertionError("edited span not found")
 
 
 def test_stale_edit_is_rejected_and_document_untouched():
@@ -142,6 +169,58 @@ def test_search_finds_every_match_and_follows_edits():
     assert [h["page"] for h in hits] == [0, 1, 2, 3]
     for h, (w, hgt) in zip(hits, r.page_sizes()):             # rects are in displayed space
         assert 0 <= h["rect"][0] < h["rect"][2] <= w and 0 <= h["rect"][1] < h["rect"][3] <= hgt
+
+
+def test_browser_font_sources():
+    """The browser build gets outside fonts on demand: the engine asks for one by key, the
+    page fetches it, and the edit is retried. Order: the user's own font, the open
+    library, then a free stand-in with identical spacing."""
+    from pdfedit import fonts
+    from pdfedit.fonts import FontWanted, WebFonts
+
+    stand_in_for_test = fitz.Font("hebo").buffer      # any real font program will do
+    saved, web = fonts.SOURCE, WebFonts()
+    fonts.SOURCE = web
+    try:
+        web.set_library({"fonts": {"carlito/Carlito-Bold.ttf": {"names": ["carlitobold"], "display": "Carlito Bold"}}})
+        web.set_local([{"postscriptName": "Calibri-Bold", "fullName": "Calibri Bold",
+                        "family": "Calibri", "style": "Bold"}])
+        d = load("edge.pdf")
+        before = d.doc[0].get_pixmap(dpi=80).samples
+        s = span(d, 0, "Acme")
+
+        def attempt():
+            try:
+                return d.edit(0, span(d, 0, "Acme").id, "Initech Holdings LLC")
+            except FontWanted as w:
+                return w.key
+
+        # characters the PDF already embeds need nothing from outside
+        assert d.edit(0, s.id, "Acme Corp")["fontSource"] == "embedded"
+        d.undo()
+        # new characters: the user's own copy is asked for first...
+        assert attempt() == "local:Calibri-Bold"
+        assert not d.dirty and d.doc[0].get_pixmap(dpi=80).samples == before   # nothing half-done
+        web.add("local:Calibri-Bold", None)               # ...it cannot be had...
+        assert attempt() == "lib:carlito/Carlito-Bold.ttf"  # ...so the free stand-in is
+        assert web.add("lib:carlito/Carlito-Bold.ttf", stand_in_for_test)
+        info = attempt()
+        assert info["fontSource"] == "standin" and info["standins"] == [{"wanted": "Calibri-Bold", "used": "Carlito Bold"}]
+        assert "Initech Holdings LLC" in [x.text for x in d.spans(0)]
+        d.undo()
+        # once the user's own font is supplied it wins
+        web.loaded.pop("local:Calibri-Bold")
+        assert attempt() == "local:Calibri-Bold"
+        web.add("local:Calibri-Bold", stand_in_for_test)
+        assert attempt()["fontSource"] == "system"
+        d.undo()
+        # a font file picked by hand is used under the names it carries
+        web = fonts.SOURCE = WebFonts()
+        added = web.add_file(stand_in_for_test, "x.ttf")
+        assert added and next(web.candidates(added[0]))[2] == "system"
+        assert web.add_file(b"not a font", "x.ttf") == []
+    finally:
+        fonts.SOURCE = saved
 
 
 def test_password_protected():

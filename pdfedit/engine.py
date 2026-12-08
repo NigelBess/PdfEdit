@@ -345,6 +345,20 @@ def _embed(page, font, cache):
     try:
         buf = font.buffer
         name = "PE" + hashlib.md5(buf).hexdigest()[:12]
+        # A file this tool saved before carries cut-down copies of the fonts under the
+        # same names. Those lack most glyphs, so they must not be picked up again.
+        doc = page.parent
+        present = {entry[4]: entry[0] for entry in page.get_fonts()}
+        while name in present:
+            key = ("whole", present[name])
+            if key not in cache:
+                try:
+                    cache[key] = doc.extract_font(present[name])[3] == buf
+                except Exception:
+                    cache[key] = False
+            if cache[key]:
+                break
+            name += "x"
         xref = page.insert_font(fontname=name, fontbuffer=buf)
         if xref not in cache:
             cache[xref] = _cid_widths(page.parent, xref)
@@ -560,7 +574,8 @@ def apply_edit(doc, resolver, pno, span_id, new_text, anchor="left", expect=None
                 for sp, glyphs, shift, res, emb in jobs))
             for sp, glyphs, shift, res, emb in jobs:
                 # glyphs whose meaning the font's own tables may not record
-                odd = {g: t for _, g, t in glyphs if len(t) > 1 or res.font.has_glyph(ord(t)) != g}
+                own = getattr(res.font, "raw", res.font)
+                odd = {g: t for _, g, t in glyphs if len(t) > 1 or own.has_glyph(ord(t)) != g}
                 if odd:
                     _teach_unicode(doc, emb[1], odd)
         except Exception as e:
@@ -574,6 +589,8 @@ def apply_edit(doc, resolver, pno, span_id, new_text, anchor="left", expect=None
         "changed": True, "font": res.label, "fontSource": res.kind,
         "substituted": [{"wanted": strip_subset(j[0].font), "used": j[3].label}
                         for j in jobs if j[3].kind == "fallback"],
+        "standins": [{"wanted": strip_subset(j[0].font), "used": j[3].label}
+                     for j in jobs if j[3].kind == "standin"],
         "moved": len(jobs) - 1,
     }
 
@@ -691,7 +708,7 @@ class Document:
             return pattern.sub(lambda m: repl, text)
 
         self._snapshot()
-        count, pages, substituted = 0, set(), {}
+        count, pages, substituted, standins = 0, set(), {}, {}
         try:
             for pno in range(self.doc.page_count):
                 done = set()
@@ -710,6 +727,8 @@ class Document:
                     pages.add(pno)
                     for s in info.get("substituted", []):
                         substituted[s["wanted"]] = s["used"]
+                    for s in info.get("standins", []):
+                        standins[s["wanted"]] = s["used"]
         except Exception:
             self._restore(self.undo_stack.pop())
             raise
@@ -719,7 +738,8 @@ class Document:
         else:
             self.undo_stack.pop()
         return {"count": count, "pages": sorted(p + 1 for p in pages),
-                "substituted": [{"wanted": k, "used": v} for k, v in substituted.items()]}
+                "substituted": [{"wanted": k, "used": v} for k, v in substituted.items()],
+                "standins": [{"wanted": k, "used": v} for k, v in standins.items()]}
 
     def undo(self):
         if not self.undo_stack:
@@ -733,15 +753,12 @@ class Document:
         """The PDF as it should be written to disk."""
         if not self.dirty:
             return self._original
-        # Work on a copy: fonts added by edits are embedded whole, so trim them down to
-        # the characters actually used, and drop the duplicates left behind by edits.
+        # Work on a copy, and drop the duplicates left behind by edits. Fonts added by
+        # edits stay whole: cutting them down to the letters in use would leave the saved
+        # file unable to take further edits in the same font.
         out = fitz.open(stream=self.doc.tobytes(encryption=fitz.PDF_ENCRYPT_KEEP), filetype="pdf")
         if out.needs_pass:
             out.authenticate(self.password)
-        try:
-            out.subset_fonts()
-        except Exception:
-            pass
         data = out.tobytes(garbage=4, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP)
         out.close()
         return data

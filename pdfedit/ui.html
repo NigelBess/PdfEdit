@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <title>PDF Text Editor</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Edit the text of a PDF in your browser, keeping its font, size and layout. Free, open source, and your files never leave your computer.">
+<link rel="icon" href="data:,">
 <style>
   :root {
     --bg: #eceef1; --panel: #ffffff; --line: #d8dce2; --text: #1c2430; --muted: #667085;
@@ -44,6 +46,13 @@
   .file.dirty .dot { visibility: visible; }
   .file .x { border: 0; background: none; padding: 0 4px; color: var(--muted); font-size: 16px; line-height: 1; }
   .hint { color: var(--muted); font-size: 12.5px; margin: 14px 6px; }
+  #fontpanel { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 12px; }
+  #fontpanel button { display: block; width: calc(100% - 12px); margin: 6px; white-space: normal; }
+  #fontpanel .hint { margin: 6px; }
+  #about { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 4px; }
+  #about a { color: var(--accent); }
+  #engine { color: var(--muted); font-size: 12.5px; }
+  #engine.failed { color: var(--danger); }
 
   main { overflow: auto; position: relative; }
   #findbar { position: sticky; top: 0; z-index: 30; display: none; gap: 8px; align-items: center; flex-wrap: wrap;
@@ -98,6 +107,7 @@
   <button id="open" class="primary">Open PDFs&hellip;</button>
   <button id="undo" disabled title="Ctrl+Z">Undo</button>
   <button id="find" disabled title="Ctrl+F">Find</button>
+  <span id="engine" role="status"></span>
   <span class="spacer"></span>
   <div class="zoom">
     <button id="zout" title="Zoom out" aria-label="Zoom out">&minus;</button>
@@ -114,7 +124,17 @@
   <div id="files"></div>
   <p class="hint">Click any text on the page to change it. Press <b>Enter</b> to apply, <b>Esc</b> to cancel.</p>
   <p class="hint"><b>Ctrl+F</b> finds and highlights every match; <b>Enter</b> / <b>Shift+Enter</b> step through them.</p>
-  <p class="hint">Your files stay on this computer. Originals are never modified; edited copies are downloaded as <i>name-edited.pdf</i>.</p>
+  <p class="hint">Your files stay on this computer<span class="webonly" hidden> &mdash; nothing is uploaded</span>. Originals are never modified; edited copies are downloaded as <i>name-edited.pdf</i>.</p>
+  <div id="fontpanel" hidden>
+    <h2>Fonts</h2>
+    <p class="hint" id="fontstatus"></p>
+    <button id="fontconnect" hidden>Use my installed fonts</button>
+    <button id="fontadd">Add a font file&hellip;</button>
+    <input id="fontpicker" type="file" accept=".ttf,.otf,.ttc,.otc" multiple hidden>
+  </div>
+  <div id="about" class="webonly" hidden>
+    <p class="hint">Free and open source (AGPL-3.0). <a id="srclink" href="#" hidden target="_blank" rel="noopener">Source code</a></p>
+  </div>
 </aside>
 
 <main id="main">
@@ -138,9 +158,13 @@
 </main>
 <div id="toasts"></div>
 
+<script>window.PDFEDIT_MODE = "web"; window.PDFEDIT_SOURCE = "";</script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
+// "local": served by the desktop tool's own server, which does the PDF work.
+// "web":   a static website; the PDF engine runs inside this browser tab.
+const LOCAL = window.PDFEDIT_MODE === "local";
 const docs = new Map();          // id -> {info, pages: [{el, img, layer, loaded}], scroll}
 let active = null;
 let zoom = 1.5;
@@ -155,16 +179,162 @@ function toast(msg, kind) {
   setTimeout(() => t.remove(), kind ? 9000 : 4000);
 }
 
-async function api(path, opts) {
+function failure(message, status) { const e = new Error(message); e.status = status; return e; }
+
+// ---------------------------------------------------------------- backend: desktop server
+async function http(path, opts) {
   const r = await fetch("/api/" + path, opts);
   if (!r.ok) {
     let msg = r.statusText;
     try { msg = (await r.json()).error || msg; } catch (e) {}
-    const err = new Error(msg); err.status = r.status; throw err;
+    throw failure(msg, r.status);
   }
   return r.json();
 }
-const post = (path, body) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
+const httpPost = (path, body) => http(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
+
+const httpBackend = {
+  open(file, password) {
+    const headers = {"X-Filename": encodeURIComponent(file.name)};
+    if (password !== null) headers["X-Password"] = encodeURIComponent(password);
+    return http("open", {method: "POST", headers, body: file});
+  },
+  close: id => httpPost("doc/" + id + "/close"),
+  image: async (id, page, scale, rev) => "/api/doc/" + id + "/page/" + page + "/image?zoom=" + scale.toFixed(3) + "&rev=" + rev,
+  spans: (id, page, rev) => http("doc/" + id + "/page/" + page + "/spans?rev=" + rev),
+  search: (id, q, matchCase) => http("doc/" + id + "/search?q=" + encodeURIComponent(q) + "&case=" + (matchCase ? 1 : 0)),
+  edit: (id, body) => httpPost("doc/" + id + "/edit", body),
+  replace: (id, body) => httpPost("doc/" + id + "/replace", body),
+  undo: id => httpPost("doc/" + id + "/undo"),
+  async download(id) {
+    const a = document.createElement("a");
+    a.href = "/api/doc/" + id + "/download"; a.download = "";
+    document.body.appendChild(a); a.click(); a.remove();
+  },
+};
+
+// ---------------------------------------------------------------- backend: in-browser engine
+let localFonts = new Map();       // PostScript name -> FontData, once the user allows it
+let fontsConnected = false;
+let libraryCount = 0;
+let engineState = LOCAL ? "ready" : "loading";
+const canConnect = "queryLocalFonts" in window;
+
+function workerBackend() {
+  const worker = new Worker("worker.js");
+  const pending = new Map();
+  let seq = 0;
+  worker.onmessage = ev => {
+    const m = ev.data;
+    if (m.status) return engineStatus(m.status, m.detail);
+    const done = pending.get(m.id);
+    pending.delete(m.id);
+    done({r: JSON.parse(m.json), data: m.data});
+  };
+  worker.onerror = ev => engineStatus("failed", ev.message || "worker error");
+  const rpc = (method, args, data) => new Promise(resolve => {
+    const id = ++seq;
+    pending.set(id, resolve);
+    worker.postMessage({id, method, payload: JSON.stringify(args || {}), data: data || null}, data ? [data] : []);
+  });
+
+  // The engine names a font it needs ("needFont"); fetch it, hand it over, ask again.
+  async function supplyFont(key) {
+    let bytes = null;
+    try {
+      if (key.startsWith("local:")) {
+        const f = localFonts.get(key.slice(6));
+        if (f) bytes = await (await f.blob()).arrayBuffer();
+      } else if (key.startsWith("lib:")) {
+        const r = await fetch("fonts/" + key.slice(4).split("/").map(encodeURIComponent).join("/"));
+        if (r.ok) bytes = await r.arrayBuffer();
+      }
+    } catch (e) { bytes = null; }
+    await rpc("addFont", {key}, bytes);
+  }
+  async function call(method, args, data) {
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const {r, data: out} = await rpc(method, args, data);
+      if (r.needFont) { await supplyFont(r.needFont); continue; }
+      if (r.error) throw failure(r.error, r.status);
+      return {result: r.ok, data: out};
+    }
+    throw failure("Could not load the fonts this edit needs.", 500);
+  }
+  const plain = async (method, args, data) => (await call(method, args, data)).result;
+
+  return {
+    call: plain,
+    open: async (file, password) => plain("open", {name: file.name, password}, await file.arrayBuffer()),
+    close: id => plain("close", {id}),
+    async image(id, page, scale) {
+      const {data} = await call("image", {id, page, zoom: scale});
+      return URL.createObjectURL(new Blob([data], {type: "image/png"}));
+    },
+    spans: (id, page) => plain("spans", {id, page}),
+    search: (id, q, matchCase) => plain("search", {id, q, matchCase}),
+    edit: (id, body) => plain("edit", Object.assign({id}, body)),
+    replace: (id, body) => plain("replace", Object.assign({id}, body)),
+    undo: id => plain("undo", {id}),
+    async download(id) {
+      const {result, data} = await call("download", {id});
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([data], {type: "application/pdf"}));
+      a.download = result.filename;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    },
+  };
+}
+
+const backend = LOCAL ? httpBackend : workerBackend();
+const release = url => { if (url && url.startsWith("blob:")) URL.revokeObjectURL(url); };
+
+function engineStatus(state, detail) {
+  engineState = state;
+  const el = $("engine");
+  el.className = state === "failed" ? "failed" : "";
+  if (state === "ready") { libraryCount = +detail || 0; el.textContent = ""; }
+  else if (state === "failed") el.textContent = "The PDF engine could not be loaded (" + detail + "). Check your connection and reload the page.";
+  else el.textContent = detail + " (first visit only; about 30 MB)";
+  updateFontPanel();
+}
+
+// ---------------------------------------------------------------- fonts (web)
+function updateFontPanel() {
+  if (LOCAL) return;
+  const library = libraryCount ? " The open font library (" + libraryCount + " fonts) is used after that." : "";
+  $("fontstatus").textContent = fontsConnected
+    ? "Using the " + localFonts.size + " fonts installed on this computer when a PDF does not contain a character you type." + library
+    : canConnect
+      ? "When you type a character a PDF does not already contain, your installed fonts give an exact match. Allow access to use them." + library
+      : "This browser cannot read installed fonts (Chrome and Edge on desktop can). You can add font files by hand." + library;
+  $("fontconnect").hidden = !canConnect || fontsConnected;
+}
+
+async function connectFonts(quiet) {
+  if (!canConnect) return;
+  try {
+    const list = await window.queryLocalFonts();
+    if (!list.length) { if (!quiet) toast("No access to installed fonts. You can allow it in the browser's site settings.", "warn"); return; }
+    localFonts = new Map(list.map(f => [f.postscriptName, f]));
+    await backend.call("setLocalFonts", {fonts: list.map(f => ({postscriptName: f.postscriptName, fullName: f.fullName, family: f.family, style: f.style}))});
+    fontsConnected = true;
+    if (!quiet) toast("Your installed fonts are now used for exact matches.");
+  } catch (e) {
+    if (!quiet) toast("Could not read installed fonts: " + e.message, "warn");
+  }
+  updateFontPanel();
+}
+
+async function addFontFiles(files) {
+  for (const f of files) {
+    try {
+      const r = await backend.call("addFontFile", {name: f.name}, await f.arrayBuffer());
+      toast("Added " + r.added.join(", ") + ".");
+    } catch (e) { toast(f.name + ": " + e.message, "error"); }
+  }
+}
 
 // ---------------------------------------------------------------- files
 async function openFiles(files) {
@@ -172,10 +342,8 @@ async function openFiles(files) {
     if (!/\.pdf$/i.test(f.name) && f.type !== "application/pdf") { toast(f.name + " is not a PDF.", "error"); continue; }
     let password = null;
     for (;;) {
-      const headers = {"X-Filename": encodeURIComponent(f.name)};
-      if (password !== null) headers["X-Password"] = encodeURIComponent(password);
       try {
-        const info = await api("open", {method: "POST", headers, body: f});
+        const info = await backend.open(f, password);
         docs.set(info.id, {info, pages: [], scroll: 0});
         show(info.id);
         break;
@@ -222,7 +390,8 @@ async function closeDoc(id) {
   if (d.info.dirty && !confirm(d.info.name + " has edits you have not downloaded. Close it anyway?")) return;
   cancelEdit();
   docs.delete(id);
-  post("doc/" + id + "/close").catch(() => {});
+  d.pages.forEach(p => release(p.url));
+  backend.close(id).catch(() => {});
   if (active === id) { active = null; $("pages").textContent = ""; const next = docs.keys().next().value; if (next) show(next); }
   renderFiles();
 }
@@ -244,6 +413,8 @@ function show(id) {
   const d = docs.get(id);
   const box = $("pages");
   observer.disconnect();
+  if (prev) prev.pages.forEach(p => release(p.url));
+  d.pages.forEach(p => release(p.url));
   box.textContent = "";
   d.pages = d.info.pages.map(([w, h], i) => {
     const el = document.createElement("div");
@@ -267,11 +438,13 @@ async function loadPage(d, i) {
   p.loaded = true;
   const id = d.info.id, rev = d.info.rev;
   const scale = Math.min(6, zoom * (window.devicePixelRatio || 1));
-  p.img.src = "/api/doc/" + id + "/page/" + i + "/image?zoom=" + scale.toFixed(3) + "&rev=" + rev;
-  let spans;
-  try { spans = await api("doc/" + id + "/page/" + i + "/spans?rev=" + rev); }
+  let url, spans;
+  try { [url, spans] = await Promise.all([backend.image(id, i, scale, rev), backend.spans(id, i, rev)]); }
   catch (e) { toast("Page " + (i + 1) + ": " + e.message, "error"); return; }
-  if (d.pages[i] !== p) return;                 // view was rebuilt meanwhile
+  if (d.pages[i] !== p) { release(url); return; }   // view was rebuilt meanwhile
+  release(p.url);
+  p.url = url;
+  p.img.src = url;
   p.layer.textContent = "";
   for (const s of spans) {
     const el = document.createElement("div");
@@ -310,8 +483,21 @@ function startEdit(d, pno, s) {
   const input = document.createElement("input");
   input.type = "text"; input.value = s.text; input.spellcheck = false;
   input.setAttribute("aria-label", "Edit text");
-  const family = (s.flags & 8) ? "Consolas, monospace" : (s.flags & 4) ? "Georgia, 'Times New Roman', serif" : "Arial, sans-serif";
-  input.style.font = ((s.flags & 2) ? "italic " : "") + ((s.flags & 16) ? "bold " : "") + Math.max(11, s.size * zoom) + "px " + "'" + s.font.split(/[-,]/)[0].replace(/[^A-Za-z0-9 ]/g, "") + "'" + ", " + family;
+  // The box can only show fonts this computer has, so it approximates the PDF's font
+  // until the edit is applied. Go by the font's name first: the serif flag PDFs carry
+  // is often wrong.
+  const fname = s.font.toLowerCase();
+  const sansName = /sans|helvet|arial|grotesk|gothic|verdana|tahoma|calibri|aleck|segoe|roboto|inter\b/.test(fname);
+  const monoName = /mono|courier|consolas|ocr|typewriter/.test(fname);
+  const narrow = /cd\b|cond|narrow|compress/.test(fname.replace(/-/g, " ")) || /cd-/.test(fname);
+  const family = (monoName || (s.flags & 8)) ? "Consolas, 'Courier New', monospace"
+    : (!sansName && (s.flags & 4)) ? "'Times New Roman', Georgia, serif"
+    : narrow ? "'Arial Narrow', 'Helvetica Neue Condensed', Arial, sans-serif"
+    : "Arial, Helvetica, sans-serif";
+  const weight = (s.flags & 16) || /bold|black|heavy/.test(fname) ? "bold "
+    : /medium|semi|demi/.test(fname) ? "500 " : /light|thin/.test(fname) ? "300 " : "";
+  const italic = (s.flags & 2) || /italic|oblique/.test(fname) ? "italic " : "";
+  input.style.font = italic + weight + Math.max(11, s.size * zoom) + "px " + "'" + s.font.split(/[-,]/)[0].replace(/[^A-Za-z0-9 ]/g, "") + "'" + ", " + family;
   const fit = () => { input.style.width = Math.max((upright ? (x1 - x0) * zoom : 0) + 24, 90, input.value.length * s.size * zoom * 0.62 + 30) + "px"; };
   fit(); input.oninput = fit;
 
@@ -338,7 +524,7 @@ function startEdit(d, pno, s) {
     if (text === s.text) return close();
     done = true; input.disabled = true; p.el.classList.add("busy");
     try {
-      const r = await post("doc/" + d.info.id + "/edit", {page: pno, span: s.id, text, anchor, expect: s.text});
+      const r = await backend.edit(d.info.id, {page: pno, span: s.id, text, anchor, expect: s.text});
       d.info = r.doc;
       describe(r);
       reload(d, pno);
@@ -358,13 +544,28 @@ function startEdit(d, pno, s) {
   editing = {cancel: close};
 }
 
+// What to suggest when an edit could not use the exact font.
+function fontTip() {
+  return !LOCAL && canConnect && !fontsConnected
+    ? " For an exact match, allow access to your installed fonts (left panel), undo, and make the edit again." : "";
+}
+
 function describe(r) {
   if (!r.changed) return;
+  const q = t => "\u201c" + t + "\u201d";
   if (r.substituted && r.substituted.length) {
     const s = r.substituted[0];
-    toast("Font substituted: “" + s.wanted + "” is not fully embedded in this PDF and is not installed on this computer, so “" + s.used + "” was used instead. Undo if the look is off.", "warn");
+    toast("Font substituted: " + q(s.wanted) + " is not fully embedded in this PDF and " +
+          (LOCAL ? "is not installed on this computer" : "was not found among your fonts or in the open font library") +
+          ", so " + q(s.used) + " was used instead. Undo if the look is off." + fontTip(), "warn");
+  } else if (r.standins && r.standins.length) {
+    const s = r.standins[0];
+    toast(q(s.wanted) + " is a commercial font and this PDF does not embed the characters you typed, so " + q(s.used) +
+          ", a free stand-in with identical spacing, was used." + fontTip(), "warn");
   } else if (r.fontSource === "system") {
     toast("Applied using your installed copy of " + r.font + " (the PDF only embeds the characters it originally used).");
+  } else if (r.fontSource === "library") {
+    toast("Applied using " + r.font + " from the open font library (the PDF only embeds the characters it originally used).");
   } else {
     toast("Applied in the original font.");
   }
@@ -374,15 +575,13 @@ async function undo() {
   const d = docs.get(active);
   if (!d || !d.info.canUndo) return;
   cancelEdit();
-  try { const r = await post("doc/" + d.info.id + "/undo"); d.info = r.doc; reload(d); }
+  try { const r = await backend.undo(d.info.id); d.info = r.doc; reload(d); }
   catch (e) { toast(e.message, "error"); }
   renderFiles();
 }
 
 function download(id) {
-  const a = document.createElement("a");
-  a.href = "/api/doc/" + id + "/download"; a.download = "";
-  document.body.appendChild(a); a.click(); a.remove();
+  backend.download(id).catch(e => toast(e.message, "error"));
 }
 
 // ---------------------------------------------------------------- find
@@ -403,7 +602,7 @@ async function refreshFind(jump) {
   if (key !== found.key) {
     const seq = ++findSeq;
     let r;
-    try { r = await api("doc/" + d.info.id + "/search?q=" + encodeURIComponent($("ffind").value) + "&case=" + ($("fcase").checked ? 1 : 0)); }
+    try { r = await backend.search(d.info.id, $("ffind").value, $("fcase").checked); }
     catch (e) { r = {hits: [], truncated: false}; }
     if (seq !== findSeq || key !== findKey()) return;        // superseded while waiting
     let cur = r.hits.length ? Math.min(Math.max(found.cur, 0), r.hits.length - 1) : -1;
@@ -467,10 +666,11 @@ async function replaceAll(everywhere) {
   for (const d of targets) {
     if (!d) continue;
     try {
-      const r = await post("doc/" + d.info.id + "/replace", {find, replace, matchCase});
+      const r = await backend.replace(d.info.id, {find, replace, matchCase});
       d.info = r.doc;
       if (r.count) { total += r.count; files++; if (d.info.id === active) reload(d); }
       for (const s of r.substituted) subs.add(s.wanted + " → " + s.used);
+      for (const s of r.standins || []) subs.add(s.wanted + " \u2192 " + s.used + " (stand-in)");
     } catch (e) { toast(d.info.name + ": " + e.message, "error"); }
   }
   $("fgo").disabled = $("fall").disabled = false;
@@ -524,6 +724,20 @@ addEventListener("drop", ev => { ev.preventDefault(); dragDepth = 0; document.bo
 addEventListener("beforeunload", ev => { if ([...docs.values()].some(d => d.info.dirty)) { ev.preventDefault(); ev.returnValue = ""; } });
 $("zlabel").textContent = Math.round(zoom * 100) + "%";
 renderFiles();
+
+if (!LOCAL) {
+  for (const el of document.querySelectorAll(".webonly")) el.hidden = false;
+  $("fontpanel").hidden = false;
+  if (window.PDFEDIT_SOURCE) { $("srclink").href = window.PDFEDIT_SOURCE; $("srclink").hidden = false; }
+  $("fontconnect").onclick = () => connectFonts(false);
+  $("fontadd").onclick = () => $("fontpicker").click();
+  $("fontpicker").onchange = ev => { addFontFiles([...ev.target.files]); ev.target.value = ""; };
+  engineStatus("loading", "Downloading the PDF engine\u2026");
+  // If access to installed fonts was granted on an earlier visit, use them straight away.
+  if (canConnect && navigator.permissions) {
+    navigator.permissions.query({name: "local-fonts"}).then(st => { if (st.state === "granted") connectFonts(true); }).catch(() => {});
+  }
+}
 </script>
 </body>
 </html>
