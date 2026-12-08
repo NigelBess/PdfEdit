@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PDF Text Editor</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #eceef1; --panel: #ffffff; --line: #d8dce2; --text: #1c2430; --muted: #667085;
+    --accent: #2563eb; --accent-soft: rgba(37, 99, 235, .14); --warn: #b45309; --danger: #b42318;
+    --shadow: 0 1px 3px rgba(16, 24, 40, .12), 0 8px 24px rgba(16, 24, 40, .10);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #15181d; --panel: #1f242b; --line: #343b46; --text: #e6e9ee; --muted: #98a2b3;
+            --accent: #6aa0ff; --accent-soft: rgba(106, 160, 255, .22); --warn: #f5b458; --danger: #ff8a7a; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font: 14px/1.4 system-ui, "Segoe UI", sans-serif; color: var(--text); background: var(--bg);
+         display: grid; grid-template-rows: auto 1fr; grid-template-columns: 240px 1fr; }
+  header { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+           background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0 12px 0 0; font-weight: 650; }
+  .spacer { flex: 1; }
+  button, .btn { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
+           border-radius: 7px; padding: 6px 12px; cursor: pointer; white-space: nowrap; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  input[type=text] { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
+           border-radius: 7px; padding: 6px 9px; min-width: 0; }
+  .zoom { display: flex; align-items: center; gap: 4px; }
+  .zoom span { min-width: 46px; text-align: center; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .zoom button { padding: 6px 10px; }
+
+  aside { background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; padding: 10px; }
+  aside h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 4px 6px 8px; }
+  .file { display: flex; align-items: center; gap: 6px; padding: 7px 8px; border-radius: 7px; cursor: pointer; }
+  .file:hover { background: var(--bg); }
+  .file.active { background: var(--accent-soft); }
+  .file .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); visibility: hidden; flex: none; }
+  .file.dirty .dot { visibility: visible; }
+  .file .x { border: 0; background: none; padding: 0 4px; color: var(--muted); font-size: 16px; line-height: 1; }
+  .hint { color: var(--muted); font-size: 12.5px; margin: 14px 6px; }
+
+  main { overflow: auto; position: relative; }
+  #findbar { position: sticky; top: 0; z-index: 30; display: none; gap: 8px; align-items: center; flex-wrap: wrap;
+             padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  #findbar.open { display: flex; }
+  #findbar input[type=text] { width: 220px; }
+  #findbar label { color: var(--muted); display: flex; gap: 5px; align-items: center; }
+  #findbar .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+  #fcount { min-width: 84px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #fcount.none { color: var(--danger); }
+  #fprev, #fnext { padding: 6px 10px; }
+  .page .hits { position: absolute; inset: 0; pointer-events: none; }
+  .hit { position: absolute; background: #ffd400; opacity: .45; mix-blend-mode: multiply; border-radius: 2px; }
+  .hit.current { background: #ff8a00; opacity: .6; outline: 2px solid #e65100; outline-offset: 1px; }
+  #pages { padding: 24px; display: flex; flex-direction: column; align-items: center; gap: 20px; min-width: min-content; }
+  .page { position: relative; background: #fff; box-shadow: var(--shadow); flex: none; }
+  .page img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; user-select: none; }
+  .page .layer { position: absolute; inset: 0; }
+  .page .num { position: absolute; top: -17px; left: 0; font-size: 11px; color: var(--muted); }
+  .span { position: absolute; cursor: text; border-radius: 2px; }
+  .span:hover { background: var(--accent-soft); outline: 1px solid var(--accent); }
+  .span.hidden-text:hover { outline-style: dashed; outline-color: var(--warn); background: rgba(180, 83, 9, .14); }
+  .page.busy .layer { pointer-events: none; }
+
+  .editor { position: absolute; z-index: 20; }
+  .editor input { display: block; height: 100%; margin: 0; padding: 0 3px; border: 0; border-radius: 2px;
+                  background: #fff; color: #000; outline: 2px solid #2563eb; box-shadow: var(--shadow);
+                  line-height: 1; }
+  .editor .meta { position: absolute; left: 0; top: calc(100% + 7px); display: flex; align-items: center; gap: 8px;
+                  background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+                  padding: 5px 8px; box-shadow: var(--shadow); white-space: nowrap; font-size: 12.5px; }
+  .editor .meta .muted { color: var(--muted); }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; padding: 2px 8px; font-size: 12px; }
+  .seg button.on { background: var(--accent); color: #fff; }
+
+  #empty { position: absolute; inset: 24px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+           gap: 10px; border: 2px dashed var(--line); border-radius: 14px; color: var(--muted); text-align: center; padding: 24px; }
+  #empty strong { color: var(--text); font-size: 17px; }
+  body.dragging #empty, body.dragging main { outline: 3px solid var(--accent); outline-offset: -6px; }
+  #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 100; max-width: 440px; }
+  .toast { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 8px;
+           padding: 9px 12px; box-shadow: var(--shadow); }
+  .toast.warn { border-left-color: var(--warn); }
+  .toast.error { border-left-color: var(--danger); }
+  @media (max-width: 720px) { body { grid-template-columns: 1fr; } aside { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>PDF Text Editor</h1>
+  <button id="open" class="primary">Open PDFs&hellip;</button>
+  <button id="undo" disabled title="Ctrl+Z">Undo</button>
+  <button id="find" disabled title="Ctrl+F">Find</button>
+  <span class="spacer"></span>
+  <div class="zoom">
+    <button id="zout" title="Zoom out" aria-label="Zoom out">&minus;</button>
+    <span id="zlabel">150%</span>
+    <button id="zin" title="Zoom in" aria-label="Zoom in">+</button>
+  </div>
+  <button id="save" disabled title="Ctrl+S">Download edited PDF</button>
+  <button id="saveall" disabled>Download all edited</button>
+  <input id="picker" type="file" accept="application/pdf,.pdf" multiple hidden>
+</header>
+
+<aside>
+  <h2>Files</h2>
+  <div id="files"></div>
+  <p class="hint">Click any text on the page to change it. Press <b>Enter</b> to apply, <b>Esc</b> to cancel.</p>
+  <p class="hint"><b>Ctrl+F</b> finds and highlights every match; <b>Enter</b> / <b>Shift+Enter</b> step through them.</p>
+  <p class="hint">Your files stay on this computer. Originals are never modified; edited copies are downloaded as <i>name-edited.pdf</i>.</p>
+</aside>
+
+<main id="main">
+  <div id="findbar">
+    <input type="text" id="ffind" placeholder="Find in this file" aria-label="Find">
+    <span id="fcount" aria-live="polite"></span>
+    <button id="fprev" title="Previous match (Shift+Enter)" aria-label="Previous match">&uarr;</button>
+    <button id="fnext" title="Next match (Enter)" aria-label="Next match">&darr;</button>
+    <label><input type="checkbox" id="fcase"> Match case</label>
+    <span class="sep"></span>
+    <input type="text" id="frepl" placeholder="Replace with" aria-label="Replace with">
+    <button id="fgo" class="primary">Replace all in this file</button>
+    <button id="fall">Replace all in every open file</button>
+    <button id="fclose" aria-label="Close find and replace">&times;</button>
+  </div>
+  <div id="empty">
+    <strong>Drop PDF files here</strong>
+    <span>or use &ldquo;Open PDFs&hellip;&rdquo;. Then click any text to edit it &mdash; the font, size, colour and position are kept.</span>
+  </div>
+  <div id="pages"></div>
+</main>
+<div id="toasts"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const docs = new Map();          // id -> {info, pages: [{el, img, layer, loaded}], scroll}
+let active = null;
+let zoom = 1.5;
+let editing = null;              // {cancel()}
+let anchor = "left";
+
+function toast(msg, kind) {
+  const t = document.createElement("div");
+  t.className = "toast " + (kind || "");
+  t.textContent = msg;
+  $("toasts").appendChild(t);
+  setTimeout(() => t.remove(), kind ? 9000 : 4000);
+}
+
+async function api(path, opts) {
+  const r = await fetch("/api/" + path, opts);
+  if (!r.ok) {
+    let msg = r.statusText;
+    try { msg = (await r.json()).error || msg; } catch (e) {}
+    const err = new Error(msg); err.status = r.status; throw err;
+  }
+  return r.json();
+}
+const post = (path, body) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
+
+// ---------------------------------------------------------------- files
+async function openFiles(files) {
+  for (const f of files) {
+    if (!/\.pdf$/i.test(f.name) && f.type !== "application/pdf") { toast(f.name + " is not a PDF.", "error"); continue; }
+    let password = null;
+    for (;;) {
+      const headers = {"X-Filename": encodeURIComponent(f.name)};
+      if (password !== null) headers["X-Password"] = encodeURIComponent(password);
+      try {
+        const info = await api("open", {method: "POST", headers, body: f});
+        docs.set(info.id, {info, pages: [], scroll: 0});
+        show(info.id);
+        break;
+      } catch (e) {
+        if (e.status === 401) {
+          password = prompt((password === null ? "" : "Wrong password. ") + f.name + " is password-protected. Password:");
+          if (password === null) break;
+        } else { toast(f.name + ": " + e.message, "error"); break; }
+      }
+    }
+  }
+  renderFiles();
+}
+
+function renderFiles() {
+  const box = $("files");
+  box.textContent = "";
+  for (const [id, d] of docs) {
+    const row = document.createElement("div");
+    row.className = "file" + (id === active ? " active" : "") + (d.info.dirty ? " dirty" : "");
+    row.title = d.info.name;
+    const dot = document.createElement("span"); dot.className = "dot"; dot.title = "Edited";
+    const name = document.createElement("span"); name.className = "name"; name.textContent = d.info.name;
+    const x = document.createElement("button"); x.className = "x"; x.innerHTML = "&times;"; x.title = "Close file";
+    x.setAttribute("aria-label", "Close " + d.info.name);
+    x.onclick = ev => { ev.stopPropagation(); closeDoc(id); };
+    row.onclick = () => show(id);
+    row.append(dot, name, x);
+    box.appendChild(row);
+  }
+  const d = docs.get(active);
+  $("undo").disabled = !(d && d.info.canUndo);
+  $("save").disabled = !d;
+  $("find").disabled = !d;
+  $("save").textContent = d && !d.info.dirty ? "Download PDF" : "Download edited PDF";
+  $("saveall").disabled = ![...docs.values()].some(x => x.info.dirty);
+  $("empty").style.display = docs.size ? "none" : "flex";
+  if (!docs.size) $("findbar").classList.remove("open");
+  refreshFind(false);
+}
+
+async function closeDoc(id) {
+  const d = docs.get(id);
+  if (d.info.dirty && !confirm(d.info.name + " has edits you have not downloaded. Close it anyway?")) return;
+  cancelEdit();
+  docs.delete(id);
+  post("doc/" + id + "/close").catch(() => {});
+  if (active === id) { active = null; $("pages").textContent = ""; const next = docs.keys().next().value; if (next) show(next); }
+  renderFiles();
+}
+
+// ---------------------------------------------------------------- pages
+const observer = new IntersectionObserver(entries => {
+  for (const e of entries) if (e.isIntersecting) {
+    const d = docs.get(active);
+    const i = +e.target.dataset.page;
+    if (d && d.pages[i] && !d.pages[i].loaded) loadPage(d, i);
+  }
+}, {root: $("main"), rootMargin: "900px 0px"});
+
+function show(id) {
+  cancelEdit();
+  const prev = docs.get(active);
+  if (prev) prev.scroll = $("main").scrollTop;
+  active = id;
+  const d = docs.get(id);
+  const box = $("pages");
+  observer.disconnect();
+  box.textContent = "";
+  d.pages = d.info.pages.map(([w, h], i) => {
+    const el = document.createElement("div");
+    el.className = "page"; el.dataset.page = i;
+    el.style.width = w * zoom + "px"; el.style.height = h * zoom + "px";
+    const img = document.createElement("img"); img.alt = "Page " + (i + 1); img.draggable = false;
+    const layer = document.createElement("div"); layer.className = "layer";
+    const num = document.createElement("div"); num.className = "num"; num.textContent = "Page " + (i + 1) + " of " + d.info.pages.length;
+    const hits = document.createElement("div"); hits.className = "hits";
+    el.append(img, hits, layer, num);
+    box.appendChild(el);
+    observer.observe(el);
+    return {el, img, layer, hits, loaded: false};
+  });
+  $("main").scrollTop = d.scroll || 0;
+  renderFiles();
+}
+
+async function loadPage(d, i) {
+  const p = d.pages[i];
+  p.loaded = true;
+  const id = d.info.id, rev = d.info.rev;
+  const scale = Math.min(6, zoom * (window.devicePixelRatio || 1));
+  p.img.src = "/api/doc/" + id + "/page/" + i + "/image?zoom=" + scale.toFixed(3) + "&rev=" + rev;
+  let spans;
+  try { spans = await api("doc/" + id + "/page/" + i + "/spans?rev=" + rev); }
+  catch (e) { toast("Page " + (i + 1) + ": " + e.message, "error"); return; }
+  if (d.pages[i] !== p) return;                 // view was rebuilt meanwhile
+  p.layer.textContent = "";
+  for (const s of spans) {
+    const el = document.createElement("div");
+    el.className = "span" + (s.hidden ? " hidden-text" : "");
+    const [x0, y0, x1, y1] = s.bbox;
+    el.style.left = x0 * zoom + "px"; el.style.top = y0 * zoom + "px";
+    el.style.width = (x1 - x0) * zoom + "px"; el.style.height = (y1 - y0) * zoom + "px";
+    el.title = s.font + " · " + s.size + " pt" + (s.hidden ? " · invisible text layer (the visible text here is part of a scanned image)" : "");
+    el.onclick = () => startEdit(d, i, s);
+    p.layer.appendChild(el);
+  }
+}
+
+function reload(d, only) {
+  d.pages.forEach((p, i) => { if (p.loaded && (only === undefined || only === i)) loadPage(d, i); });
+}
+
+function setZoom(z) {
+  zoom = Math.max(0.5, Math.min(4, Math.round(z * 100) / 100));
+  $("zlabel").textContent = Math.round(zoom * 100) + "%";
+  if (active) { const m = $("main"), frac = m.scrollTop / Math.max(1, m.scrollHeight); show(active); m.scrollTop = frac * m.scrollHeight; }
+}
+
+// ---------------------------------------------------------------- editing
+function cancelEdit() { if (editing) editing.cancel(); }
+
+function startEdit(d, pno, s) {
+  cancelEdit();
+  const p = d.pages[pno];
+  const [x0, y0, x1, y1] = s.bbox;
+  const upright = Math.abs(x1 - x0) >= Math.abs(y1 - y0) || s.text.length < 2;
+  const h = upright ? (y1 - y0) : s.size * 1.25;
+  const box = document.createElement("div");
+  box.className = "editor";
+  box.style.left = x0 * zoom - 3 + "px"; box.style.top = y0 * zoom + "px"; box.style.height = Math.max(18, h * zoom) + "px";
+  const input = document.createElement("input");
+  input.type = "text"; input.value = s.text; input.spellcheck = false;
+  input.setAttribute("aria-label", "Edit text");
+  const family = (s.flags & 8) ? "Consolas, monospace" : (s.flags & 4) ? "Georgia, 'Times New Roman', serif" : "Arial, sans-serif";
+  input.style.font = ((s.flags & 2) ? "italic " : "") + ((s.flags & 16) ? "bold " : "") + Math.max(11, s.size * zoom) + "px " + "'" + s.font.split(/[-,]/)[0].replace(/[^A-Za-z0-9 ]/g, "") + "'" + ", " + family;
+  const fit = () => { input.style.width = Math.max((upright ? (x1 - x0) * zoom : 0) + 24, 90, input.value.length * s.size * zoom * 0.62 + 30) + "px"; };
+  fit(); input.oninput = fit;
+
+  const meta = document.createElement("div"); meta.className = "meta";
+  const label = document.createElement("span"); label.textContent = s.font + " · " + s.size + " pt";
+  const seg = document.createElement("span"); seg.className = "seg"; seg.title = "Which edge stays fixed if the text gets longer or shorter";
+  for (const [k, t] of [["left", "Keep left"], ["center", "Centre"], ["right", "Keep right"]]) {
+    const b = document.createElement("button"); b.type = "button"; b.textContent = t; b.className = k === anchor ? "on" : "";
+    b.onmousedown = ev => ev.preventDefault();   // keep focus in the text box
+    b.onclick = () => { anchor = k; for (const c of seg.children) c.className = c === b ? "on" : ""; };
+    seg.appendChild(b);
+  }
+  const tip = document.createElement("span"); tip.className = "muted"; tip.textContent = "Enter ↵ apply · Esc cancel";
+  meta.append(label, seg, tip);
+  box.append(input, meta);
+  p.el.appendChild(box);
+  input.focus(); input.select();
+
+  let done = false;
+  const close = () => { done = true; box.remove(); editing = null; };
+  const commit = async () => {
+    if (done) return;
+    const text = input.value;
+    if (text === s.text) return close();
+    done = true; input.disabled = true; p.el.classList.add("busy");
+    try {
+      const r = await post("doc/" + d.info.id + "/edit", {page: pno, span: s.id, text, anchor, expect: s.text});
+      d.info = r.doc;
+      describe(r);
+      reload(d, pno);
+    } catch (e) {
+      toast(e.message, "error");
+      if (e.status === 422 && /reload|changed/.test(e.message)) reload(d, pno);
+    } finally {
+      p.el.classList.remove("busy"); box.remove(); editing = null; renderFiles();
+    }
+  };
+  input.onkeydown = ev => {
+    if (ev.key === "Enter") { ev.preventDefault(); commit(); }
+    else if (ev.key === "Escape") { ev.preventDefault(); close(); }
+    ev.stopPropagation();
+  };
+  input.onblur = () => { if (!done) commit(); };
+  editing = {cancel: close};
+}
+
+function describe(r) {
+  if (!r.changed) return;
+  if (r.substituted && r.substituted.length) {
+    const s = r.substituted[0];
+    toast("Font substituted: “" + s.wanted + "” is not fully embedded in this PDF and is not installed on this computer, so “" + s.used + "” was used instead. Undo if the look is off.", "warn");
+  } else if (r.fontSource === "system") {
+    toast("Applied using your installed copy of " + r.font + " (the PDF only embeds the characters it originally used).");
+  } else {
+    toast("Applied in the original font.");
+  }
+}
+
+async function undo() {
+  const d = docs.get(active);
+  if (!d || !d.info.canUndo) return;
+  cancelEdit();
+  try { const r = await post("doc/" + d.info.id + "/undo"); d.info = r.doc; reload(d); }
+  catch (e) { toast(e.message, "error"); }
+  renderFiles();
+}
+
+function download(id) {
+  const a = document.createElement("a");
+  a.href = "/api/doc/" + id + "/download"; a.download = "";
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+// ---------------------------------------------------------------- find
+let found = {key: "", hits: [], els: [], cur: -1, truncated: false};
+let findSeq = 0;
+const findOpen = () => $("findbar").classList.contains("open");
+
+function findKey() {
+  const d = docs.get(active), q = $("ffind").value;
+  return d && findOpen() && q ? [d.info.id, d.info.rev, $("fcase").checked ? 1 : 0, q].join("|") : "";
+}
+
+// Re-run the search if the query or the document changed, then (re)draw the highlights.
+// jump: move to the first match at or below the current scroll position.
+async function refreshFind(jump) {
+  const key = findKey(), d = docs.get(active);
+  if (!key) { found = {key: "", hits: [], els: [], cur: -1, truncated: false}; drawHits(); return; }
+  if (key !== found.key) {
+    const seq = ++findSeq;
+    let r;
+    try { r = await api("doc/" + d.info.id + "/search?q=" + encodeURIComponent($("ffind").value) + "&case=" + ($("fcase").checked ? 1 : 0)); }
+    catch (e) { r = {hits: [], truncated: false}; }
+    if (seq !== findSeq || key !== findKey()) return;        // superseded while waiting
+    let cur = r.hits.length ? Math.min(Math.max(found.cur, 0), r.hits.length - 1) : -1;
+    if (jump && r.hits.length) {
+      const top = $("main").scrollTop;
+      cur = r.hits.findIndex(h => d.pages[h.page] && d.pages[h.page].el.offsetTop + h.rect[3] * zoom >= top);
+      if (cur < 0) cur = 0;
+    }
+    found = {key, hits: r.hits, els: [], cur, truncated: r.truncated};
+  }
+  drawHits();
+  if (jump) scrollToHit();
+}
+
+function drawHits() {
+  const d = docs.get(active);
+  if (d) for (const p of d.pages) p.hits.textContent = "";
+  found.els = found.hits.map((h, i) => {
+    const p = d && d.pages[h.page];
+    if (!p) return null;
+    const el = document.createElement("div");
+    el.className = "hit" + (i === found.cur ? " current" : "");
+    const [x0, y0, x1, y1] = h.rect;
+    el.style.left = x0 * zoom - 1 + "px"; el.style.top = y0 * zoom - 1 + "px";
+    el.style.width = (x1 - x0) * zoom + 2 + "px"; el.style.height = (y1 - y0) * zoom + 2 + "px";
+    p.hits.appendChild(el);
+    return el;
+  });
+  const n = found.hits.length, label = $("fcount");
+  label.className = found.key && !n ? "none" : "";
+  label.textContent = !found.key ? "" : !n ? "No matches" : (found.cur + 1) + " of " + n + (found.truncated ? "+" : "");
+  $("fprev").disabled = $("fnext").disabled = n < 1;
+}
+
+function scrollToHit() {
+  const d = docs.get(active), h = found.hits[found.cur];
+  if (!d || !h) return;
+  const m = $("main"), p = d.pages[h.page].el;
+  const y = p.offsetTop + h.rect[1] * zoom, x = p.offsetLeft + h.rect[0] * zoom;
+  if (y < m.scrollTop + 70 || y > m.scrollTop + m.clientHeight - 60) m.scrollTop = y - m.clientHeight / 3;
+  if (x < m.scrollLeft + 20 || x > m.scrollLeft + m.clientWidth - 60) m.scrollLeft = x - m.clientWidth / 3;
+}
+
+function stepFind(dir) {
+  const n = found.hits.length;
+  if (!n) return;
+  if (found.els[found.cur]) found.els[found.cur].classList.remove("current");
+  found.cur = (found.cur + dir + n) % n;
+  if (found.els[found.cur]) found.els[found.cur].classList.add("current");
+  $("fcount").textContent = (found.cur + 1) + " of " + n + (found.truncated ? "+" : "");
+  scrollToHit();
+}
+
+async function replaceAll(everywhere) {
+  const find = $("ffind").value, replace = $("frepl").value, matchCase = $("fcase").checked;
+  if (!find) { $("ffind").focus(); return; }
+  cancelEdit();
+  const targets = everywhere ? [...docs.values()] : [docs.get(active)];
+  let total = 0, files = 0; const subs = new Set();
+  $("fgo").disabled = $("fall").disabled = true;
+  for (const d of targets) {
+    if (!d) continue;
+    try {
+      const r = await post("doc/" + d.info.id + "/replace", {find, replace, matchCase});
+      d.info = r.doc;
+      if (r.count) { total += r.count; files++; if (d.info.id === active) reload(d); }
+      for (const s of r.substituted) subs.add(s.wanted + " → " + s.used);
+    } catch (e) { toast(d.info.name + ": " + e.message, "error"); }
+  }
+  $("fgo").disabled = $("fall").disabled = false;
+  toast(total ? "Replaced " + total + " occurrence" + (total === 1 ? "" : "s") + (everywhere ? " in " + files + " file" + (files === 1 ? "" : "s") : "") + "."
+              : "No matches found. (Matches must sit inside one run of same-font text on one line.)", total ? "" : "warn");
+  if (subs.size) toast("Font substituted for some replacements: " + [...subs].join(", "), "warn");
+  renderFiles();
+}
+
+// ---------------------------------------------------------------- wiring
+$("open").onclick = () => $("picker").click();
+$("picker").onchange = ev => { openFiles([...ev.target.files]); ev.target.value = ""; };
+$("undo").onclick = undo;
+$("save").onclick = () => active && download(active);
+$("saveall").onclick = async () => { for (const [id, d] of docs) if (d.info.dirty) { download(id); await new Promise(r => setTimeout(r, 400)); } };
+$("zin").onclick = () => setZoom(zoom + 0.25);
+$("zout").onclick = () => setZoom(zoom - 0.25);
+const toggleFind = open => {
+  $("findbar").classList.toggle("open", open);
+  if (open) { $("ffind").focus(); $("ffind").select(); }
+  refreshFind(open);
+};
+let findTimer = 0;
+$("ffind").oninput = () => { clearTimeout(findTimer); findTimer = setTimeout(() => refreshFind(true), 180); };
+$("fcase").onchange = () => refreshFind(true);
+$("fnext").onclick = () => stepFind(1);
+$("fprev").onclick = () => stepFind(-1);
+$("find").onclick = () => toggleFind(!$("findbar").classList.contains("open"));
+$("fclose").onclick = () => toggleFind(false);
+$("fgo").onclick = () => replaceAll(false);
+$("fall").onclick = () => replaceAll(true);
+$("ffind").onkeydown = ev => {
+  if (ev.key === "Enter") { ev.preventDefault(); clearTimeout(findTimer); findKey() === found.key ? stepFind(ev.shiftKey ? -1 : 1) : refreshFind(true); }
+  if (ev.key === "Escape") toggleFind(false);
+};
+$("frepl").onkeydown = ev => { if (ev.key === "Enter") replaceAll(false); if (ev.key === "Escape") toggleFind(false); };
+
+document.addEventListener("keydown", ev => {
+  const mod = ev.ctrlKey || ev.metaKey;
+  const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+  if (mod && ev.key.toLowerCase() === "z" && !typing) { ev.preventDefault(); undo(); }
+  if (mod && ev.key.toLowerCase() === "s") { ev.preventDefault(); if (active) download(active); }
+  if (mod && ev.key.toLowerCase() === "f" && active) { ev.preventDefault(); toggleFind(true); }
+  if (ev.key === "F3" && findOpen()) { ev.preventDefault(); stepFind(ev.shiftKey ? -1 : 1); }
+});
+let dragDepth = 0;
+addEventListener("dragenter", ev => { ev.preventDefault(); dragDepth++; document.body.classList.add("dragging"); });
+addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove("dragging"); } });
+addEventListener("dragover", ev => ev.preventDefault());
+addEventListener("drop", ev => { ev.preventDefault(); dragDepth = 0; document.body.classList.remove("dragging"); openFiles([...ev.dataTransfer.files]); });
+addEventListener("beforeunload", ev => { if ([...docs.values()].some(d => d.info.dirty)) { ev.preventDefault(); ev.returnValue = ""; } });
+$("zlabel").textContent = Math.round(zoom * 100) + "%";
+renderFiles();
+</script>
+</body>
+</html>
