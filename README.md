@@ -108,10 +108,10 @@ to a private S3 bucket served by CloudFront. One-time setup:
    (IAM > Identity providers > `token.actions.githubusercontent.com`), paste its ARN into
    `GitHubOidcProviderArn`; otherwise leave it empty. Tick the box acknowledging that the
    stack creates IAM resources.
-2. When the stack is complete, copy its *Outputs* into GitHub repository **variables**
-   (Settings > Secrets and variables > Actions > Variables):
+2. When the stack is complete, copy its *Outputs* into the `env` block near the top of
+   [.github/workflows/deploy.yml](.github/workflows/deploy.yml) (none of them is a secret):
 
-   | Variable | Stack output |
+   | `env` name | Stack output |
    | --- | --- |
    | `SITE_BUCKET` | `BucketName` |
    | `CLOUDFRONT_DISTRIBUTION_ID` | `DistributionId` |
