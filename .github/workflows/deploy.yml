@@ -42,17 +42,27 @@ jobs:
         run: pip install -r requirements.txt fonttools brotli
 
       # The open font library takes a long time to build and rarely changes, so it is
-      # rebuilt only when the script that defines it changes.
+      # rebuilt only when the script that defines it changes. It is saved as soon as it
+      # is built, so a failure in a later step does not cost another rebuild.
       - name: Restore font library
         id: fonts
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: web/fonts
           key: font-library-${{ hashFiles('tools/build_fonts.py') }}
 
       - name: Build font library
         if: steps.fonts.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}   # the font list comes from the GitHub API
         run: python -u tools/build_fonts.py
+
+      - name: Save font library
+        if: steps.fonts.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: web/fonts
+          key: ${{ steps.fonts.outputs.cache-primary-key }}
 
       - name: Build site
         run: |

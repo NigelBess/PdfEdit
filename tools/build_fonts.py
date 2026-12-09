@@ -58,7 +58,13 @@ def fetch(url, cache_path=None):
     if cache_path and os.path.exists(cache_path):
         with open(cache_path, "rb") as f:
             return f.read()
-    req = urllib.request.Request(url, headers={"User-Agent": "font-library-builder"})
+    headers = {"User-Agent": "font-library-builder"}
+    # The GitHub API allows very few anonymous requests per address, and build machines
+    # share addresses; a token (GitHub Actions provides one) lifts that limit.
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith("https://api.github.com/"):
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=120) as r:
         data = r.read()
     if cache_path:
