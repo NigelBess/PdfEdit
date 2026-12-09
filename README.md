@@ -96,14 +96,34 @@ the same `engine.py` and `fonts.py` the desktop tool uses. The first visit downl
 30 MB from the CDN; after that the browser has it cached.
 
 To publish, upload `dist/` to any static host that serves HTTPS. HTTPS matters: browsers only
-allow reading installed fonts on secure pages. On AWS that means an S3 bucket behind
-CloudFront, for example:
+allow reading installed fonts on secure pages.
 
-```
-aws s3 sync dist s3://YOUR-BUCKET --delete --exclude "fonts/*" --cache-control "no-cache"
-aws s3 sync dist/fonts s3://YOUR-BUCKET/fonts --delete --cache-control "public, max-age=31536000"
-aws cloudfront create-invalidation --distribution-id YOUR-ID --paths "/index.html" "/worker.js" "/py/*"
-```
+### Automatic deployment to AWS
+
+Every push to `master` is published by [.github/workflows/deploy.yml](.github/workflows/deploy.yml)
+to a private S3 bucket served by CloudFront. One-time setup:
+
+1. In the AWS console open CloudFormation, choose *Create stack*, and upload
+   [infra/aws.yml](infra/aws.yml). If the account already has a GitHub identity provider
+   (IAM > Identity providers > `token.actions.githubusercontent.com`), paste its ARN into
+   `GitHubOidcProviderArn`; otherwise leave it empty. Tick the box acknowledging that the
+   stack creates IAM resources.
+2. When the stack is complete, copy its *Outputs* into GitHub repository **variables**
+   (Settings > Secrets and variables > Actions > Variables):
+
+   | Variable | Stack output |
+   | --- | --- |
+   | `SITE_BUCKET` | `BucketName` |
+   | `CLOUDFRONT_DISTRIBUTION_ID` | `DistributionId` |
+   | `AWS_DEPLOY_ROLE_ARN` | `DeployRoleArn` |
+   | `AWS_REGION` | `Region` |
+
+3. Push to `master`, or run the *Deploy website* workflow by hand. The site is at the stack's
+   `SiteUrl` output.
+
+No AWS keys are stored in GitHub: the workflow assumes a role that only this repository's
+`master` branch may use, and that may only write to this bucket and refresh this distribution.
+The first run builds the font library and takes a while; later runs reuse it.
 
 (`build_fonts.py --families a,b,c` builds a different set of families; names are the folder
 names in the [Google Fonts repository](https://github.com/google/fonts).)
