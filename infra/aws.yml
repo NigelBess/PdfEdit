@@ -7,8 +7,11 @@ Description: >
 Parameters:
   GitHubRepo:
     Type: String
-    Default: NigelBess/PdfEdit
-    Description: owner/name of the GitHub repository allowed to deploy.
+    Default: NigelBess@34083290/PdfEdit@1488996962
+    Description: >
+      The GitHub repository allowed to deploy, as GitHub names it in its sign-in token:
+      owner@ownerId/name@repoId. The numbers are "owner.id" and "id" at
+      https://api.github.com/repos/OWNER/NAME.
   DeployBranch:
     Type: String
     Default: master
